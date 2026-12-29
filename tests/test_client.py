@@ -9,7 +9,8 @@ import pytest
 from aresponses import ResponsesMockServer
 from freezegun import freeze_time
 
-from aiorecollect.client import Client, PickupType
+from aiorecollect import Address, Client, async_search_addresses
+from aiorecollect.client import PickupType
 from aiorecollect.errors import DataError, RequestError
 from tests.common import TEST_PLACE_ID, TEST_SERVICE_ID, load_fixture
 
@@ -236,3 +237,109 @@ async def test_request_error(aresponses: ResponsesMockServer) -> None:
         with pytest.raises(RequestError):
             client = Client(TEST_PLACE_ID, TEST_SERVICE_ID, session=session)
             await client.async_get_pickup_events()
+
+
+@pytest.mark.asyncio
+async def test_search_addresses(aresponses: ResponsesMockServer) -> None:
+    """Test searching without IDs and skipping non-selectable results.
+
+    Args:
+        aresponses: An aresponses server.
+    """
+    parcel = {
+        "type": "parcel",
+        "name": "10 Main St",
+        "place_id": TEST_PLACE_ID,
+        "service_id": TEST_SERVICE_ID,
+    }
+    aresponses.add(
+        "api.recollect.net",
+        "/api/areas/Atlantis/services/waste/address-suggest",
+        "get",
+        aiohttp.web_response.json_response(
+            [
+                parcel,
+                {**parcel, "type": "street"},
+                {**parcel, "place_id": None},
+                {**parcel, "service_id": None},
+                {**parcel, "name": ""},
+                {**parcel, "name": "12 Main St", "place_id": "second"},
+            ]
+        ),
+    )
+
+    async with aiohttp.ClientSession() as session:
+        matches = await async_search_addresses(
+            "Atlantis", "Main & 1st", session=session
+        )
+        assert not session.closed
+
+    assert dict(aresponses.history[0].request.query) == {
+        "q": "Main & 1st",
+        "locale": "en",
+    }
+    assert matches == [
+        Address("10 Main St", TEST_PLACE_ID, TEST_SERVICE_ID),
+        Address("12 Main St", "second", TEST_SERVICE_ID),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_search_no_matches(aresponses: ResponsesMockServer) -> None:
+    """Test an explicit service and locale with no matches.
+
+    Args:
+        aresponses: An aresponses server.
+    """
+    aresponses.add(
+        "api.recollect.net",
+        f"/api/areas/GuelphON/services/{TEST_SERVICE_ID}/address-suggest",
+        "get",
+        aiohttp.web_response.json_response([]),
+    )
+
+    assert (
+        await async_search_addresses(
+            "GuelphON", "Unknown", service_id=TEST_SERVICE_ID, locale="fr"
+        )
+        == []
+    )
+    assert aresponses.history[0].request.query["locale"] == "fr"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", ["{}", "invalid"])
+async def test_search_invalid_data(aresponses: ResponsesMockServer, body: str) -> None:
+    """Test malformed address responses.
+
+    Args:
+        aresponses: An aresponses server.
+        body: Invalid response content.
+    """
+    aresponses.add(
+        "api.recollect.net",
+        "/api/areas/Atlantis/services/waste/address-suggest",
+        "get",
+        aresponses.Response(text=body, content_type="application/json"),
+    )
+
+    with pytest.raises(DataError):
+        await async_search_addresses("Atlantis", "Main")
+
+
+@pytest.mark.asyncio
+async def test_search_request_error(aresponses: ResponsesMockServer) -> None:
+    """Test that HTTP errors do not expose the address.
+
+    Args:
+        aresponses: An aresponses server.
+    """
+    aresponses.add(
+        "api.recollect.net",
+        "/api/areas/Atlantis/services/waste/address-suggest",
+        "get",
+        aresponses.Response(status=502),
+    )
+    with pytest.raises(RequestError) as error:
+        await async_search_addresses("Atlantis", "10 Main St")
+    assert "Main" not in str(error.value)

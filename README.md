@@ -31,7 +31,23 @@ pip install aiorecollect
 
 # Place and Service IDs
 
-To use `aiorecollect`, you must know both your ReCollect Place and Service IDs.
+To fetch a schedule, you need a ReCollect place ID and service ID. If you
+know your municipality's ReCollect area name, you can look up both IDs by
+street address. The example below runs inside an async function.
+
+```python
+from aiorecollect import Client, async_search_addresses
+
+matches = await async_search_addresses("GuelphON", "1 Carden St")
+if len(matches) == 1:
+    address = matches[0]
+    client = Client(address.place_id, address.service_id)
+```
+
+If several addresses match, display each `name` and let the user choose.
+An empty list means there are no selectable matches. The search uses the
+area's `waste` service and the `en` locale by default. You can pass
+`service_id`, `locale`, and an existing aiohttp `session` as keyword arguments.
 
 In general, cities/municipalities that utilize ReCollect will give you a way to
 subscribe to a calendar with pickup dates. If you examine the iCal URL for this
@@ -52,7 +68,7 @@ from aiorecollect import Client
 
 async def main() -> None:
     """Run."""
-    client = await Client("<PLACE ID>", "<SERVICE ID>")
+    client = Client("<PLACE ID>", 123)  # Replace 123 with your service ID.
 
     # The client has a few attributes that you can access:
     client.place_id
