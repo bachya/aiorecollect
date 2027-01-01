@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, cast
+from urllib.parse import quote
 
 from aiohttp import ClientSession, ClientTimeout
 from aiohttp.client_exceptions import ClientError
@@ -14,6 +16,7 @@ from aiorecollect.errors import DataError, RequestError
 
 _LOGGER = logging.getLogger(__name__)
 
+ADDRESS_URL = "https://api.recollect.net/api/areas/{}/services/{}/address-suggest"
 API_URL_SCAFFOLD = "https://api.recollect.net/api/places/{0}/services/{1}/events"
 
 DEFAULT_TIMEOUT = 10
@@ -34,6 +37,85 @@ class PickupEvent:
     date: date
     pickup_types: list[PickupType]
     area_name: str | None
+
+
+@dataclass(frozen=True)
+class Address:
+    """Define a selectable address and the IDs needed to fetch its schedule."""
+
+    name: str
+    place_id: str
+    service_id: int
+
+
+async def _async_request(
+    url: str, params: dict[str, str], session: ClientSession | None
+) -> object:
+    """Fetch JSON, closing only sessions created here."""
+    owns_session = False
+    if session is None or session.closed:
+        session = ClientSession(timeout=ClientTimeout(total=DEFAULT_TIMEOUT))
+        owns_session = True
+
+    try:
+        async with session.get(url, params=params) as resp:
+            resp.raise_for_status()
+            return await resp.json()
+    except (ClientError, asyncio.TimeoutError) as err:
+        raise RequestError(err) from None
+    except ValueError as err:
+        raise DataError("Invalid JSON response") from err
+    finally:
+        if owns_session:
+            await session.close()
+
+
+async def async_search_addresses(
+    area: str,
+    query: str,
+    *,
+    service_id: int | None = None,
+    locale: str = "en",
+    session: ClientSession | None = None,
+) -> list[Address]:
+    """Search for addresses before creating a Client.
+
+    Args:
+        area: ReCollect area name, such as GuelphON.
+        query: Street address or partial address.
+        service_id: Optional service ID. Defaults to the area's waste service.
+        locale: ReCollect locale for the results.
+        session: An optional aiohttp ClientSession.
+
+    Returns:
+        Selectable addresses in the order returned by ReCollect.
+
+    Raises:
+        RequestError: Raised upon an underlying HTTP error.
+        DataError: Raised if the response is not a JSON list.
+    """
+    service = service_id if service_id is not None else "waste"
+    url = ADDRESS_URL.format(quote(area, safe=""), service)
+    try:
+        data = await _async_request(url, {"q": query, "locale": locale}, session)
+    except RequestError:
+        # The request URL can contain a street address.
+        raise RequestError("Address search failed") from None
+    if not isinstance(data, list):
+        raise DataError("Expected a list of address suggestions")
+
+    addresses = []
+    for item in data:
+        if not isinstance(item, dict) or item.get("type") != "parcel":
+            continue
+        name = item.get("name")
+        place_id = item.get("place_id")
+        result_service = item.get("service_id")
+        if not isinstance(result_service, int) or isinstance(result_service, bool):
+            continue
+        if isinstance(name, str) and name and isinstance(place_id, str) and place_id:
+            addresses.append(Address(name, place_id, result_service))
+    return addresses
 
 
 class Client:
@@ -70,44 +152,8 @@ class Client:
         if start_date and end_date:
             url += f"?after={start_date.isoformat()}&before={end_date.isoformat()}"
 
-        return await self._async_request("get", url)
-
-    async def _async_request(
-        self, method: str, url: str, **kwargs: dict[str, Any]
-    ) -> dict:
-        """Make an API request.
-
-        Args:
-            method: An HTTP method.
-            url: An API url to query.
-            **kwargs: Additional kwargs to send with the request.
-
-        Returns:
-            An API response payload.
-
-        Raises:
-            RequestError: Raised upon an underlying HTTP error.
-        """
-        if use_running_session := self._session and not self._session.closed:
-            session = self._session
-        else:
-            session = ClientSession(timeout=ClientTimeout(total=DEFAULT_TIMEOUT))
-
-        kwargs.setdefault("params", {})
-        # ReCollect includes some "reminder" events in its JSON, which often aren't
-        # related to actual pickups and can clutter the response; we hide these:
-        kwargs["params"]["hide"] = "reminder_only"
-
-        try:
-            async with session.request(method, url, **kwargs) as resp:
-                data = await resp.json()
-                resp.raise_for_status()
-        except ClientError as err:
-            raise RequestError(err) from None
-        finally:
-            if not use_running_session:
-                await session.close()
-
+        # Hide reminders unrelated to actual pickups.
+        data = await _async_request(url, {"hide": "reminder_only"}, self._session)
         _LOGGER.debug("Data received for %s: %s", url, data)
 
         return cast(dict[str, Any], data)
