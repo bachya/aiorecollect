@@ -48,7 +48,7 @@ class Address:
     service_id: int
 
 
-async def _async_get_json(
+async def _async_request(
     url: str, params: dict[str, str], session: ClientSession | None
 ) -> object:
     """Fetch JSON, closing only sessions created here."""
@@ -97,7 +97,7 @@ async def async_search_addresses(
     service = service_id if service_id is not None else "waste"
     url = ADDRESS_URL.format(quote(area, safe=""), service)
     try:
-        data = await _async_get_json(url, {"q": query, "locale": locale}, session)
+        data = await _async_request(url, {"q": query, "locale": locale}, session)
     except RequestError:
         # The request URL can contain a street address.
         raise RequestError("Address search failed") from None
@@ -153,7 +153,7 @@ class Client:
             url += f"?after={start_date.isoformat()}&before={end_date.isoformat()}"
 
         # Hide reminders unrelated to actual pickups.
-        data = await _async_get_json(url, {"hide": "reminder_only"}, self._session)
+        data = await _async_request(url, {"hide": "reminder_only"}, self._session)
         _LOGGER.debug("Data received for %s: %s", url, data)
 
         return cast(dict[str, Any], data)
